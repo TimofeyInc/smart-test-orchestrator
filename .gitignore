@@ -18,7 +18,8 @@ __pycache__/
 reports/
 
 # Локальные экспериментальные данные
-/experiments/
+/experiments/*
+!/experiments/benchmark.py
 
 # Базы данных SQLite
 *.db
