@@ -1,8 +1,16 @@
 
 name: Smart Test Orchestrator
 
-# Параметры ручного запуска тестирования.
+# Автоматический запуск при изменении приложения или тестов.
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "demo_app/**"
+      - "tests/demo/**"
+
+  # Параметры ручного запуска тестирования.
   workflow_dispatch:
     inputs:
       job_count:
@@ -186,8 +194,8 @@ jobs:
       - name: Create execution plan
         id: plan
         env:
-          JOB_COUNT: ${{ inputs.job_count }}
-          INCLUDE_FAILURE: ${{ inputs.include_failure }}
+          JOB_COUNT: ${{ inputs.job_count || '3' }}
+          INCLUDE_FAILURE: ${{ inputs.include_failure || false }}
         shell: bash
         run: |
           if [ "$INCLUDE_FAILURE" = "true" ]; then
