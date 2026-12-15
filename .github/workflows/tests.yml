@@ -1,0 +1,307 @@
+
+name: Smart Test Orchestrator
+
+# Параметры ручного запуска тестирования.
+on:
+  workflow_dispatch:
+    inputs:
+      job_count:
+        description: "Number of regular parallel jobs"
+        required: true
+        default: "3"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+          - "6"
+
+      reset_history:
+        description: "Reset test execution history"
+        required: true
+        default: false
+        type: boolean
+
+      include_failure:
+        description: "Include intentionally failing test"
+        required: true
+        default: false
+        type: boolean
+
+# Предотвращаем одновременное обновление истории одной ветки.
+concurrency:
+  group: smart-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+# Предоставляем только необходимые разрешения.
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+jobs:
+
+  # ==========================================
+  # ЭТАП 1. ПОДГОТОВКА ПЛАНА
+  # ==========================================
+
+  prepare:
+    name: Prepare execution plan
+    runs-on: ubuntu-latest
+
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install pytest
+
+      - name: Restore previous history
+        if: ${{ !inputs.reset_history }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p data
+
+          # Ищем завершённые запуски текущей ветки.
+          RUN_IDS=$(gh api \
+            --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs" \
+            -f branch="$BRANCH" \
+            -f status=completed \
+            -f per_page=100 \
+            --paginate \
+            --jq '.workflow_runs[].id')
+
+          RESTORED=false
+
+          for RUN_ID in $RUN_IDS; do
+
+            # Не используем артефакты текущего запуска.
+            if [ "$RUN_ID" = "$GITHUB_RUN_ID" ]; then
+              continue
+            fi
+
+            # Ищем последнюю доступную базу данных.
+            ARTIFACT=$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+              --paginate \
+              --jq '.artifacts[] |
+                select(.expired == false) |
+                select(.name | startswith("test-history-")) |
+                [.id, .name] | @tsv' \
+              | sort -nr \
+              | head -n 1 \
+              | cut -f 2)
+
+            if [ -n "$ARTIFACT" ]; then
+              gh run download "$RUN_ID" \
+                --name "$ARTIFACT" \
+                --dir data
+
+              test -s data/ci_history.db
+
+              echo "History restored from run $RUN_ID"
+              RESTORED=true
+              break
+            fi
+          done
+
+          if [ "$RESTORED" = false ]; then
+            echo "No available history. Starting with an empty database."
+          fi
+
+      - name: Reset history
+        if: ${{ inputs.reset_history }}
+        run: |
+          mkdir -p data
+          rm -f data/ci_history.db
+          echo "History reset requested"
+
+      - name: Create execution plan
+        id: plan
+        env:
+          JOB_COUNT: ${{ inputs.job_count }}
+          INCLUDE_FAILURE: ${{ inputs.include_failure }}
+        shell: bash
+        run: |
+          if [ "$INCLUDE_FAILURE" = "true" ]; then
+            python -m orchestrator.ci prepare \
+              --jobs "$JOB_COUNT" \
+              --test-path tests/demo \
+              --test-path tests/experiments
+          else
+            python -m orchestrator.ci prepare \
+              --jobs "$JOB_COUNT" \
+              --test-path tests/demo
+          fi
+
+      # Передаём план и исходную историю следующим джобам.
+      - name: Upload execution plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: execution-plan-${{ github.run_attempt }}
+          path: |
+            reports/ci/plan.json
+            data/ci_history.db
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================
+  # ЭТАП 2. ПАРАЛЛЕЛЬНОЕ ВЫПОЛНЕНИЕ
+  # ==========================================
+
+  execute:
+    name: Job ${{ matrix.job_number }} (${{ matrix.job_type }})
+    needs: prepare
+    runs-on: ubuntu-latest
+
+    strategy:
+      # Ошибка одной группы не отменяет остальные.
+      fail-fast: false
+
+      # Матрица создаётся нашим алгоритмом.
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install pytest
+
+      - name: Download execution plan
+        uses: actions/download-artifact@v4
+        with:
+          name: execution-plan-${{ github.run_attempt }}
+          path: .
+
+      - name: Execute assigned tests
+        run: |
+          python -m orchestrator.ci execute \
+            --job ${{ matrix.job_number }}
+
+      # Каждая группа сохраняет независимый отчёт.
+      - name: Upload job results
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-results-${{ github.run_attempt }}-${{ matrix.job_number }}
+          path: reports/ci/results/job_${{ matrix.job_number }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================
+  # ЭТАП 3. ОБЪЕДИНЕНИЕ РЕЗУЛЬТАТОВ
+  # ==========================================
+
+  finalize:
+    name: Finalize and save history
+    needs:
+      - prepare
+      - execute
+
+    if: ${{ always() && !cancelled() && needs.prepare.result == 'success' }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install pytest
+
+      - name: Check execution status
+        env:
+          EXECUTION_RESULT: ${{ needs.execute.result }}
+        run: |
+          if [ "$EXECUTION_RESULT" != "success" ]; then
+            echo "::error::One or more execution jobs failed"
+            exit 2
+          fi
+
+      - name: Download execution plan and history
+        uses: actions/download-artifact@v4
+        with:
+          name: execution-plan-${{ github.run_attempt }}
+          path: .
+
+      - name: Download all job results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: job-results-${{ github.run_attempt }}-*
+          path: reports/ci/results
+          merge-multiple: true
+
+      - name: Finalize test execution
+        id: finalize
+        shell: bash
+        run: |
+          # Сначала сохраняем результаты, затем оцениваем статус.
+          EXIT_CODE=0
+
+          python -m orchestrator.ci finalize \
+            --mode ci || EXIT_CODE=$?
+
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" -gt 1 ]; then
+            echo "::error::Orchestrator execution error"
+            exit "$EXIT_CODE"
+          fi
+
+      # Сохраняем историю даже при блокирующих падениях.
+      - name: Upload updated history
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-history-${{ github.run_attempt }}
+          path: data/ci_history.db
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload final report
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-summary-${{ github.run_attempt }}
+          path: reports/ci/summary.json
+          if-no-files-found: error
+          retention-days: 90
+
+      # Только после сохранения истории выставляем статус CI.
+      - name: Set final workflow status
+        env:
+          EXIT_CODE: ${{ steps.finalize.outputs.exit_code }}
+        run: |
+          if [ "$EXIT_CODE" = "1" ]; then
+            echo "::error::Blocking test failures detected"
+            exit 1
+          fi
+
+          echo "Test execution completed successfully"
