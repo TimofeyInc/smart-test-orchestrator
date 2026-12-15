@@ -47,11 +47,59 @@ env:
 jobs:
 
   # ==========================================
+  # ЭТАП 0. ТЕСТИРОВАНИЕ ОРКЕСТРАТОРА
+  # ==========================================
+
+  unit_tests:
+    name: Orchestrator unit tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install pytest
+
+      # Проверяем программный код самого оркестратора.
+      - name: Run orchestrator tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p reports
+
+          python -m pytest tests/orchestrator -v \
+            --junitxml=reports/orchestrator-tests.xml \
+            | tee reports/orchestrator-tests.txt
+
+      # Сохраняем отчёт даже при неуспешных тестах.
+      - name: Upload unit test report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: orchestrator-unit-tests-${{ github.run_attempt }}
+          path: |
+            reports/orchestrator-tests.xml
+            reports/orchestrator-tests.txt
+          if-no-files-found: warn
+          retention-days: 90
+
+  # ==========================================
   # ЭТАП 1. ПОДГОТОВКА ПЛАНА
   # ==========================================
 
   prepare:
     name: Prepare execution plan
+
+    # Планирование начинается только после проверки ядра.
+    needs: unit_tests
+
     runs-on: ubuntu-latest
 
     outputs:
