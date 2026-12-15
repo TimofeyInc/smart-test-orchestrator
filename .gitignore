@@ -1,0 +1,34 @@
+
+# Виртуальное окружение
+.venv/
+venv/
+
+# Временные файлы Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Кэш pytest
+.pytest_cache/
+
+# Настройки редактора
+.vscode/
+
+# Временные отчёты
+reports/
+
+# Локальные экспериментальные данные
+experiments/
+
+# Базы данных SQLite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Секреты и переменные окружения
+.env
+
+# Временные файлы операционной системы
+.DS_Store
+Thumbs.db
