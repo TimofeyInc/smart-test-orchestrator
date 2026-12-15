@@ -1,3 +1,4 @@
+# Демонстрационное приложение для проверки CI-оркестратора.
 from dataclasses import dataclass
 
 
