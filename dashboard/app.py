@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from orchestrator.database import Database
 from orchestrator.flaky import FlakyDetector
+from orchestrator.github_sync import sync_history
 
 
 st.set_page_config(
@@ -1085,27 +1086,38 @@ def main():
 
     # Получаем доступные локальные базы данных.
     data_dir = ROOT_DIR / "data"
+    # Синхронизация доступна даже при отсутствии локальных баз.
+    if st.sidebar.button("Получить историю из GitHub", width="stretch"):
+        try:
+            with st.spinner("Загрузка истории из GitHub Actions..."):
+                run = sync_history(data_dir)
+            st.session_state["database_source"] = "cloud_history_latest.db"
+            st.session_state.pop("distribution_run", None)
+            st.sidebar.success("История обновлена.")
+            st.sidebar.markdown(f"[Запуск GitHub Actions]({run['url']})")
+        except Exception as error:
+            st.sidebar.error(f"Не удалось обновить историю: {error}")
+
     databases = sorted(data_dir.glob("*.db"))
 
     if not databases:
         st.error("В каталоге data отсутствуют базы данных.")
         return
 
-    default_index = next(
-        (
-            index
-            for index, path in enumerate(databases)
-            if path.name == "cloud_history.db"
-        ),
-        0,
-    )
+    names = [path.name for path in databases]
+    if st.session_state.get("database_source") not in names:
+        st.session_state["database_source"] = next(
+            (name for name in ("cloud_history_latest.db", "cloud_history.db")
+             if name in names),
+            names[0],
+        )
 
-    db_path = st.sidebar.selectbox(
+    selected_name = st.sidebar.selectbox(
         "Источник данных",
-        options=databases,
-        index=default_index,
-        format_func=lambda path: path.name,
+        options=names,
+        key="database_source",
     )
+    db_path = data_dir / selected_name
 
     # Нажатие кнопки инициирует повторное чтение SQLite.
     st.sidebar.button(
